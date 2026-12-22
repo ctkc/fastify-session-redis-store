@@ -22,6 +22,7 @@ interface NormalizedRedisClient {
   scanIterator(match: string, count: number): AsyncIterable<string>;
   del(key: string[]): Promise<number>;
   mget(key: string[]): Promise<(string | null)[]>;
+  eval(script: string, key: string, args: string[]): Promise<unknown>;
 }
 
 export interface Serializer {
@@ -40,6 +41,27 @@ export interface RedisStoreOptions {
 }
 
 const noop = (_err?: unknown, _data?: any) => {};
+
+// Replaces a value only if it is still the one that was read (ARGV[1]).
+// ARGV[2] is the new value, without it the key is deleted. ARGV[3] is the ttl.
+// Returns null and not 0 if it has changed: ioredis can return 0 as "0".
+const REPLACE_IF_UNCHANGED = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+  return false
+end
+if not ARGV[2] then
+  redis.call("DEL", KEYS[1])
+elseif ARGV[3] then
+  redis.call("SET", KEYS[1], ARGV[2], "EX", ARGV[3])
+else
+  redis.call("SET", KEYS[1], ARGV[2])
+end
+return 1
+`;
+
+// An attempt only fails when another request has updated the session, so N
+// concurrent updates of one session need at most N attempts.
+const MAX_REPLACE_ATTEMPTS = 100;
 
 export class RedisStore extends MemoryStore {
   client: NormalizedRedisClient;
@@ -77,6 +99,10 @@ export class RedisStore extends MemoryStore {
       del: (key) => client.del(key),
       expire: (key, ttl) => client.expire(key, ttl),
       mget: (keys) => (isRedis ? client.mGet(keys) : client.mget(keys)),
+      eval: (script, key, args) =>
+        isRedis
+          ? client.eval(script, { keys: [key], arguments: args })
+          : client.eval(script, 1, key, ...args),
       scanIterator: (match, count) => {
         if (isRedis) return client.scanIterator({ MATCH: match, COUNT: count });
 
@@ -116,6 +142,42 @@ export class RedisStore extends MemoryStore {
       } else {
         return this.destroy(sid, cb);
       }
+    } catch (err) {
+      return cb(err);
+    }
+  }
+
+  // Required by @fastify/session >= 11.1.6 to update an existing session. The
+  // generation is checked here and not in Lua, because only the serializer can
+  // read the stored value.
+  async compareAndSet(
+    sid: string,
+    expectedGeneration: string,
+    sess: SessionData,
+    cb = noop,
+  ) {
+    let key = this.prefix + sid;
+    try {
+      let ttl = this._getTTL(sess);
+      let args: string[] = [];
+      if (ttl > 0) {
+        args.push(this.serializer.stringify(sess));
+        if (!this.disableTTL) args.push(String(ttl));
+      }
+
+      for (let i = 0; i < MAX_REPLACE_ATTEMPTS; i++) {
+        let data = await this.client.get(key);
+        let stored: any = data && (await this.serializer.parse(data));
+        let generation = stored?.__fastifySessionMetadata?.generation ?? sid;
+        if (!data || !stored || generation !== expectedGeneration) {
+          let err = new Error("The session does not exist or has changed");
+          return cb(Object.assign(err, { code: "ENOENT" }));
+        }
+
+        if (await this.client.eval(REPLACE_IF_UNCHANGED, key, [data, ...args]))
+          return cb();
+      }
+      return cb(new Error("The session has too many concurrent updates"));
     } catch (err) {
       return cb(err);
     }
